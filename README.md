@@ -441,7 +441,7 @@ See the **Extensibility** section for details on implementing custom capability 
 
 ### PIPELINING: advertised vs. actual behaviour
 
-Advertising `PIPELINING` in `EHLO` is a statement of capability — the server only switches into queued-response pipelined mode when it detects the client is actually piping commands (the server peeks for additional immediate data after reading a command). When pipelining mode is active, responses may be queued, but they are flushed when commands that break pipelining are encountered (e.g., `DATA`, `BDAT`, `AUTH`, `STARTTLS`, `QUIT`).
+Advertising `PIPELINING` in `EHLO` is a statement of capability — the server accepts multiple commands per TCP read (RFC 2920) and writes each response to the socket immediately, in command order, as soon as the command has been processed. Pipelining clients can therefore batch freely (e.g. `MAIL` + all `RCPT`s in one segment, then `DATA` in the next) and read each reply without waiting for the server to see further input.
 
 ### `VRFY` support
 

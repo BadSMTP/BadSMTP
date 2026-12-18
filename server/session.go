@@ -75,9 +75,9 @@ type Session struct {
 	conn       net.Conn
 	connReader *bufio.Reader
 	connTP     *textproto.Reader
-	// writeMu serialises writes to conn and access to responseQueue. The command
-	// loop and the shutdown path (CloseWith421) run in separate goroutines, so
-	// they must not write to the connection or touch the queue concurrently.
+	// writeMu serialises writes to conn. The command loop and the shutdown path
+	// (CloseWith421) run in separate goroutines, so they must not write to the
+	// connection concurrently.
 	writeMu       sync.Mutex
 	state         smtp.State
 	heloName      string
@@ -107,10 +107,6 @@ type Session struct {
 	xclientLogin    string
 	xclientDestAddr string
 	xclientDestPort int
-
-	// Pipelining support
-	responseQueue  []string // Buffer for pipelined responses
-	pipeliningMode bool     // Whether currently processing pipelined commands
 
 	// Per-session advertised SIZE limit (0 means use global MaxMessageSize)
 	advertisedSize int
@@ -225,16 +221,6 @@ func (s *Session) runCommandLoop() error {
 			time.Sleep(time.Duration(s.commandDelay) * time.Second)
 		}
 
-		// Detect whether the client is pipelining: if the server supports PIPELINING
-		// and there's more data immediately available from the client, enable
-		// pipeliningMode so responses are queued and flushed in order.
-		if s.capabilities.Pipelining && !s.pipeliningMode {
-			if s.detectPipelining() {
-				s.pipeliningMode = true
-				s.logger.Debug("Pipelining detected; enabling queued responses", logging.F("client_ip", s.logger.GetClientIP()))
-			}
-		}
-
 		if err := s.handleCommand(line); err != nil {
 			if err == io.EOF {
 				return nil
@@ -243,32 +229,6 @@ func (s *Session) runCommandLoop() error {
 			return err
 		}
 	}
-}
-
-// detectPipelining does a short non-blocking peek to see if the client has written
-// more data (multiple commands) without waiting for a response. It sets a short
-// read deadline so the peek does not block.
-func (s *Session) detectPipelining() bool {
-	// Set a tiny read deadline to avoid blocking; log any error but don't treat it as fatal.
-	if err := s.conn.SetReadDeadline(time.Now().Add(pipeliningDetectTimeout)); err != nil {
-		s.logger.Debug("failed to set read deadline for pipelining detection", logging.F("err", err))
-	}
-	defer func() {
-		if err := s.conn.SetReadDeadline(time.Time{}); err != nil {
-			s.logger.Debug("failed to clear read deadline after pipelining detection", logging.F("err", err))
-		}
-	}()
-
-	// Peek 1 byte: if data is available immediately, Peek will succeed; if not,
-	// it will return an error (possibly timeout). We consider pipelining detected
-	// only when Peek succeeds.
-	if s.connReader == nil {
-		return false
-	}
-	if _, err := s.connReader.Peek(1); err == nil {
-		return true
-	}
-	return false
 }
 
 func (s *Session) handleCommand(line string) error {
@@ -284,14 +244,6 @@ func (s *Session) handleCommand(line string) error {
 		return nil
 	}
 
-	// Check if this command breaks pipelining
-	if s.breaksPipelining(cmd.Name) {
-		if err := s.flushResponses(); err != nil {
-			return err
-		}
-		s.pipeliningMode = false
-	}
-
 	var cmdErr error
 	if h, ok := commandDispatch[cmd.Name]; ok {
 		cmdErr = h(s, cmd)
@@ -305,9 +257,6 @@ func (s *Session) handleCommand(line string) error {
 		}
 	}
 
-	if cmdErr != nil || s.breaksPipelining(cmd.Name) {
-		return s.flushAndReturn(cmdErr)
-	}
 	return cmdErr
 }
 
@@ -434,14 +383,6 @@ var commandDispatch = map[string]func(*Session, *smtp.Command) error{
 	smtp.CmdQUIT:     func(s *Session, _ *smtp.Command) error { return s.handleQuit() },
 	smtp.CmdVRFY:     (*Session).handleVrfy,
 	smtp.CmdXCLIENT:  (*Session).handleXclient,
-}
-
-// flushAndReturn flushes any pending responses and returns the error
-func (s *Session) flushAndReturn(cmdErr error) error {
-	if flushErr := s.flushResponses(); flushErr != nil {
-		return flushErr
-	}
-	return cmdErr
 }
 
 func (s *Session) handleHelo(cmd *smtp.Command) error {
@@ -1182,38 +1123,16 @@ func (s *Session) isResponse421(response string) bool {
 	return false
 }
 
+// writeResponse sends a response to the client immediately. Responses are
+// produced by the single command-loop goroutine in command order, so no
+// queuing is needed for pipelined batches (RFC 2920): each reply is written
+// to the socket as soon as its command has been processed. The log line is
+// emitted only after a successful write, so it can never claim a send that
+// did not happen.
 func (s *Session) writeResponse(response string) error {
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 
-	is421 := s.isResponse421(response)
-
-	// If pipelining mode is active, queue the response instead of sending immediately
-	if s.pipeliningMode && !is421 {
-		s.responseQueue = append(s.responseQueue, response)
-		s.logger.LogResponse(response, " (queued)")
-		return nil
-	}
-
-	// If pipelining mode is active and we have a 421, flush queued responses,
-	// send the 421, close the connection and signal EOF to stop the session.
-	if s.pipeliningMode && is421 {
-		if err := s.flushResponsesLocked(); err != nil {
-			return err
-		}
-		// Ensure response lines are properly terminated
-		if _, err := s.conn.Write([]byte(response + "\r\n")); err != nil {
-			s.logger.LogResponse(response, "")
-			return err
-		}
-		s.logger.LogResponse(response, "")
-		if err := s.conn.Close(); err != nil {
-			s.logger.Debug("Error closing connection after sending 421 (pipelined)", logging.F("err", err))
-		}
-		return io.EOF
-	}
-
-	// Normal mode: send response immediately
 	if _, err := s.conn.Write([]byte(response + "\r\n")); err != nil {
 		s.logger.LogResponse(response, "")
 		return err
@@ -1221,7 +1140,7 @@ func (s *Session) writeResponse(response string) error {
 	s.logger.LogResponse(response, "")
 
 	// If response was 421, close and signal EOF
-	if is421 {
+	if s.isResponse421(response) {
 		if err := s.conn.Close(); err != nil {
 			s.logger.Debug("Error closing connection after sending 421", logging.F("err", err))
 		}
@@ -1241,15 +1160,9 @@ func (s *Session) CloseWith421(ctx context.Context, reason string) error {
 	}
 	resp := fmt.Sprintf("%d %s", smtp.Code421, msg)
 
-	// Serialise with the command loop's own writes/queue access.
+	// Serialise with the command loop's own writes.
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
-
-	// Flush any queued responses first
-	if err := s.flushResponsesLocked(); err != nil {
-		s.logger.Debug("flushResponses failed during shutdown", logging.F("err", err))
-		// continue trying to notify client even if flushing fails
-	}
 
 	// Determine write deadline from context (max 5s)
 	var dl time.Time
@@ -1287,64 +1200,6 @@ func (s *Session) CloseWith421(ctx context.Context, reason string) error {
 
 	s.logger.LogResponse(resp, " (shutdown)")
 	return nil
-}
-
-// breaksPipelining returns true if a command requires breaking pipelining mode.
-// These commands require immediate processing and cannot be queued.
-func (s *Session) breaksPipelining(cmdName string) bool {
-	switch cmdName {
-	case smtp.CmdDATA:
-		// DATA requires reading message content from stream
-		return true
-	case smtp.CmdBDAT:
-		// BDAT requires reading chunk data from stream
-		return true
-	case smtp.CmdAUTH:
-		// AUTH may require multi-step exchanges
-		return true
-	case smtp.CmdSTARTTLS:
-		// STARTTLS changes the connection state
-		return true
-	case smtp.CmdQUIT:
-		// QUIT terminates the connection
-		return true
-	case smtp.CmdXCLIENT:
-		// XCLIENT resets the session to the greeting protocol stage and
-		// may re-trigger drop/delay behaviours, so it must not be served
-		// from a pipelined batch; flush first (Postfix: send at end of a
-		// command group).
-		return true
-	default:
-		return false
-	}
-}
-
-// flushResponses sends all queued responses at once.
-// flushResponsesLocked sends and clears the queued pipelined responses. The
-// caller must hold s.writeMu.
-func (s *Session) flushResponsesLocked() error {
-	if len(s.responseQueue) == 0 {
-		return nil
-	}
-
-	// Send all responses together
-	for _, response := range s.responseQueue {
-		if _, err := s.conn.Write([]byte(response + "\r\n")); err != nil {
-			return err
-		}
-	}
-
-	// Clear the queue
-	s.responseQueue = nil
-	return nil
-}
-
-// flushResponses acquires the write lock and flushes the queued responses. Used
-// by the command loop; callers already holding s.writeMu use flushResponsesLocked.
-func (s *Session) flushResponses() error {
-	s.writeMu.Lock()
-	defer s.writeMu.Unlock()
-	return s.flushResponsesLocked()
 }
 
 // getAuthMechanisms returns auth mechanisms string based on capability parts.
@@ -1405,11 +1260,6 @@ func (s *Session) SetMetadata(key string, value any) {
 }
 
 const (
-	// pipeliningDetectTimeout is the deadline used when peeking the connection to
-	// detect whether a client has sent additional commands without waiting for
-	// responses (i.e. is pipelining). A small timeout avoids blocking I/O.
-	pipeliningDetectTimeout = 10 * time.Millisecond
-
 	// Bounds for per-session advertised SIZE from EHLO hostname.
 	advertisedSizeMin = 1000     // minimum allowed advertised SIZE (bytes)
 	advertisedSizeMax = 10485760 // maximum allowed advertised SIZE (bytes), 10Mb

@@ -5,6 +5,12 @@ All notable changes to BadSMTP will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.4](https://github.com/BadSMTP/BadSMTP/compare/v0.3.3...v0.3.4) - 2026-12-18
+
+### Fixed
+
+- Pipelined commands (`MAIL` + `RCPT`s etc. sent in a single TCP read, as invited by the advertised `PIPELINING` extension) hung compliant clients: responses were queued internally and only flushed when a later command arrived in a new read. Responses are now written to the socket immediately, in command order (RFC 2920), and the `SMTP response sent` log is only emitted after a successful write.
+
 ## [0.3.3](https://github.com/BadSMTP/BadSMTP/compare/v0.3.2...v0.3.3) - 2026-11-07
 
 ### Changed
